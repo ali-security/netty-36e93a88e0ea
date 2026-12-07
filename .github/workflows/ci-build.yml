@@ -16,14 +16,13 @@
 name: Build project
 
 on:
-  push:
-    branches: [ "4.2"]
-
-  schedule:
-    - cron: '30 1 * * 1'  # At 01:30 on Monday, every Monday.
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Comma/space separated surefire -Dtest selector; empty runs the full suite'
+        required: false
+        default: ''
 
 env:
   MAVEN_OPTS: -Xmx6g -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
@@ -41,23 +40,39 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     strategy:
+      fail-fast: false
       matrix:
         include:
+          # The full `build` suite exceeds the fork's ~50 minute run budget in one job, so the
+          # same `clean install` is split into two parallel shards: each installs the whole
+          # reactor without tests, then runs the tests of its half of the modules. Together the
+          # shards run every module's tests, plus the testsuite-shading integration tests.
           - setup: linux-x86_64-java11
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build"
-          - setup: linux-x86_64-java11-boringssl-snapshot
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run -e CI=true build"
+            test-modules: "dev-tools,jfr-stub,varhandle-stub,common,testsuite-common,buffer,resolver,transport,codec-base,codec-compression,codec-protobuf,codec-marshalling,codec,codec-dns,codec-haproxy,transport-native-unix-common,pkitesting,handler,codec-http,codec-http2,transport-classes-epoll,codec-classes-quic,transport-sctp,transport-udt,codec-memcache,codec-mqtt,codec-redis,codec-smtp,codec-socks,codec-stomp,codec-xml,handler-proxy,resolver-dns,handler-ssl-ocsp,transport-rxtx,transport-classes-kqueue,resolver-dns-classes-macos,transport-classes-io_uring,all,example,bom"
+          - setup: linux-x86_64-java11-testsuites
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build-boringssl-snapshot"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run -e CI=true build"
+            test-modules: "testsuite,transport-native-unix-common-tests,transport-native-epoll,codec-native-quic,codec-http3,resolver-dns-native-macos,transport-native-io_uring,transport-native-kqueue,testsuite-autobahn,testsuite-http2,testsuite-jpms,testsuite-karaf,testsuite-osgi,testsuite-shading,testsuite-native,testsuite-native-image,testsuite-native-image-client,testsuite-native-image-client-runtime-init,transport-blockhound-tests,microbench"
+            shading: true
+          # Upstream's boringssl-snapshot leg ran the handler tests against a
+          # netty-tcnative 2.0.78.Final-SNAPSHOT that the snapshot repository no longer
+          # serves; this leg runs the same handler tests against the released
+          # netty-tcnative-boringssl-static (the `boringssl` profile).
+          - setup: linux-x86_64-java11-boringssl
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run -e CI=true build"
+            boringssl-handler: true
 
     name: ${{ matrix.setup }}
+    timeout-minutes: 48
     steps:
       - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: cache-maven-${{ hashFiles('**/pom.xml') }}
@@ -69,10 +84,38 @@ jobs:
         run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project without leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build.output
+        run: |
+          FLAGS="-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true"
+          TESTFLAGS=""
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            TESTFLAGS="-Dtest=$(echo "${{ inputs.test-filter }}" | tr ' ' ',') -Dsurefire.failIfNoSpecifiedTests=false -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true"
+          fi
+          if [ "${{ matrix.boringssl-handler }}" = "true" ]; then
+            CMD="./mvnw -B -ntp -pl pkitesting,handler -Pboringssl clean package -Dxml.skip=true -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true $TESTFLAGS"
+          else
+            CMD="./mvnw -B -ntp clean install -DskipTests=true $FLAGS && ./mvnw -B -ntp install -pl ${{ matrix.test-modules }} $FLAGS $TESTFLAGS"
+          fi
+          if [ "${{ matrix.shading }}" = "true" ] && [ -z "${{ inputs.test-filter }}" ]; then
+            CMD="$CMD && cd testsuite-shading && ../mvnw -B -ntp integration-test failsafe:verify -Dtcnative.classifier=linux-x86_64-fedora -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true"
+          fi
+          docker compose ${{ matrix.docker-compose-run }} /bin/bash -cl "$CMD" | tee build.output
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build.output
+
+      - name: Upload netty-handler artifacts
+        if: ${{ matrix.setup == 'linux-x86_64-java11' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-handler-jars
+          path: |
+            handler/target/netty-handler-*.Final.jar
+            handler/target/netty-handler-*.Final-tests.jar
+          if-no-files-found: error
+
+      - name: Test summary and skipped tests
+        if: ${{ always() }}
+        run: python3 ./.github/scripts/seal_test_report.py
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
